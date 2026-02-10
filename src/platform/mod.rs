@@ -770,9 +770,7 @@ impl SyncDevice {
         offset: usize,
         event: &InterruptEvent,
     ) -> std::io::Result<usize> {
-        self.send_multiple0(gro_table, bufs, offset, |tun, buf| {
-            tun.write_interruptible(buf, event)
-        })
+        self.send_multiple0_intr(gro_table, bufs, offset, event)
     }
     #[cfg(feature = "interruptible")]
     pub fn recv_multiple_intr<B: AsRef<[u8]> + AsMut<[u8]>>(

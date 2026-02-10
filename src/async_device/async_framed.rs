@@ -768,7 +768,7 @@ impl PacketArena {
         if self.offset == 0 {
             return Ok(());
         }
-        if !self.gro_table.to_write.is_empty() {
+        if !self.gro_table.write_groups.is_empty() {
             return Ok(());
         }
         crate::platform::offload::handle_gro(
@@ -777,7 +777,7 @@ impl PacketArena {
             &mut self.gro_table.tcp_gro_table,
             &mut self.gro_table.udp_gro_table,
             dev.udp_gso,
-            &mut self.gro_table.to_write,
+            &mut self.gro_table.write_groups,
         )
     }
     fn poll_send_bufs(&mut self, cx: &mut Context<'_>, dev: &AsyncDevice) -> Poll<io::Result<()>> {
@@ -786,15 +786,27 @@ impl PacketArena {
         }
         let gro_table = &mut self.gro_table;
         let bufs = &self.bufs[..self.offset];
-        for buf_idx in &gro_table.to_write[self.send_index..] {
-            let rs = dev.poll_send(cx, &bufs[*buf_idx]);
+        for group in &gro_table.write_groups[self.send_index..] {
+            let rs = if group.segments.is_empty() {
+                dev.poll_send(cx, &bufs[group.lead_buf_idx])
+            } else {
+                // Assemble contiguous buffer for framed path (vectored poll deferred)
+                let lead = &bufs[group.lead_buf_idx];
+                let extra_len: usize = group.segments.iter().map(|s| s.end - s.start).sum();
+                let mut assembled = Vec::with_capacity(lead.as_ref().len() + extra_len);
+                assembled.extend_from_slice(lead.as_ref());
+                for seg in &group.segments {
+                    assembled.extend_from_slice(&bufs[seg.buf_idx].as_ref()[seg.start..seg.end]);
+                }
+                dev.poll_send(cx, &assembled)
+            };
             match rs {
                 Poll::Ready(Ok(_)) => {
                     self.send_index += 1;
                 }
                 Poll::Ready(Err(e)) => {
                     self.send_index += 1;
-                    if self.send_index >= gro_table.to_write.len() {
+                    if self.send_index >= gro_table.write_groups.len() {
                         self.reset();
                     }
                     return Poll::Ready(Err(e));
@@ -816,7 +828,7 @@ impl PacketArena {
         self.send_index = 0;
     }
     fn is_idle(&self) -> bool {
-        IDEAL_BATCH_SIZE > self.offset && self.gro_table.to_write.is_empty()
+        IDEAL_BATCH_SIZE > self.offset && self.gro_table.write_groups.is_empty()
     }
 }
 struct DeviceFramedReadInner<'a, C, T = AsyncDevice> {

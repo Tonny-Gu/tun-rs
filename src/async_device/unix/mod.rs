@@ -280,6 +280,7 @@ impl AsyncDevice {
         bufs: &mut [B],
         mut offset: usize,
     ) -> io::Result<usize> {
+        use crate::platform::offload::WriteGroup;
         gro_table.reset();
         let tun = self.get_ref();
         if tun.vnet_hdr {
@@ -289,19 +290,36 @@ impl AsyncDevice {
                 &mut gro_table.tcp_gro_table,
                 &mut gro_table.udp_gro_table,
                 tun.udp_gso,
-                &mut gro_table.to_write,
+                &mut gro_table.write_groups,
             )?;
             offset -= VIRTIO_NET_HDR_LEN;
         } else {
             for i in 0..bufs.len() {
-                gro_table.to_write.push(i);
+                gro_table.write_groups.push(WriteGroup {
+                    lead_buf_idx: i,
+                    segments: vec![],
+                });
             }
         }
 
         let mut total = 0;
         let mut err = Ok(());
-        for buf_idx in &gro_table.to_write {
-            match self.send(&bufs[*buf_idx].as_ref()[offset..]).await {
+        for group in &gro_table.write_groups {
+            let lead = &bufs[group.lead_buf_idx].as_ref()[offset..];
+            let result = if group.segments.is_empty() {
+                self.send(lead).await
+            } else {
+                let mut iovecs: Vec<IoSlice<'_>> =
+                    Vec::with_capacity(1 + group.segments.len());
+                iovecs.push(IoSlice::new(lead));
+                for seg in &group.segments {
+                    iovecs.push(IoSlice::new(
+                        &bufs[seg.buf_idx].as_ref()[seg.start..seg.end],
+                    ));
+                }
+                self.send_vectored(&iovecs).await
+            };
+            match result {
                 Ok(n) => {
                     total += n;
                 }
