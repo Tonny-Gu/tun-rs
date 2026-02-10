@@ -104,6 +104,20 @@ use libc::{IPPROTO_TCP, IPPROTO_UDP};
 use std::collections::HashMap;
 use std::io;
 
+/// Describes a payload segment in a source buffer for scatter-gather I/O.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PayloadSegment {
+    pub buf_idx: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Describes how to write a single coalesced packet via writev.
+pub(crate) struct WriteGroup {
+    pub lead_buf_idx: usize,
+    pub segments: Vec<PayloadSegment>,
+}
+
 /// GSO type: Not a GSO frame (normal packet).
 ///
 /// This indicates a regular packet without Generic Segmentation Offload applied.
@@ -485,6 +499,7 @@ impl TcpGROTable {
             tcph_len: tcph_len as u8,
             sent_seq: BigEndian::read_u32(&pkt[tcph_offset + 4..tcph_offset + 8]),
             psh_set: pkt[tcph_offset + TCP_FLAGS_OFFSET] & TCP_FLAG_PSH != 0,
+            segments: Vec::new(),
         };
 
         let items = self
@@ -494,20 +509,10 @@ impl TcpGROTable {
         items.push(item);
     }
 }
-// func (t *tcpGROTable) updateAt(item tcpGROItem, i int) {
-// 	items, _ := t.itemsByFlow[item.key]
-// 	items[i] = item
-// }
-//
-// func (t *tcpGROTable) deleteAt(key tcpFlowKey, i int) {
-// 	items, _ := t.itemsByFlow[key]
-// 	items = append(items[:i], items[i+1:]...)
-// 	t.itemsByFlow[key] = items
-// }
 
 /// tcpGROItem represents bookkeeping data for a TCP packet during the lifetime
 /// of a GRO evaluation across a vector of packets.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TcpGROItem {
     key: TcpFlowKey,
     sent_seq: u32,   // the sequence number
@@ -517,13 +522,9 @@ pub struct TcpGROItem {
     iph_len: u8,     // ip header len
     tcph_len: u8,    // tcp header len
     psh_set: bool,   // psh flag is set
+    segments: Vec<PayloadSegment>,
 }
 
-// func (t *tcpGROTable) newItems() []tcpGROItem {
-// 	var items []tcpGROItem
-// 	items, t.itemsPool = t.itemsPool[len(t.itemsPool)-1], t.itemsPool[:len(t.itemsPool)-1]
-// 	return items
-// }
 impl TcpGROTable {
     fn reset(&mut self) {
         for (_key, mut items) in self.items_by_flow.drain() {
@@ -639,6 +640,7 @@ impl UdpGROTable {
             gso_size: (pkt.len() - (udph_offset + UDP_H_LEN)) as u16,
             iph_len: udph_offset as u8,
             c_sum_known_invalid,
+            segments: Vec::new(),
         };
         let items = self
             .items_by_flow
@@ -647,14 +649,10 @@ impl UdpGROTable {
         items.push(item);
     }
 }
-// func (u *udpGROTable) updateAt(item udpGROItem, i int) {
-// 	items, _ := u.itemsByFlow[item.key]
-// 	items[i] = item
-// }
 
 /// udpGROItem represents bookkeeping data for a UDP packet during the lifetime
 /// of a GRO evaluation across a vector of packets.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct UdpGROItem {
     key: UdpFlowKey,           // udpFlowKey
     bufs_index: u16,           // the index into the original bufs slice
@@ -662,12 +660,8 @@ pub struct UdpGROItem {
     gso_size: u16,             // payload size
     iph_len: u8,               // ip header len
     c_sum_known_invalid: bool, // UDP header checksum validity; a false value DOES NOT imply valid, just unknown.
+    segments: Vec<PayloadSegment>,
 }
-// func (u *udpGROTable) newItems() []udpGROItem {
-// 	var items []udpGROItem
-// 	items, u.itemsPool = u.itemsPool[len(u.itemsPool)-1], u.itemsPool[:len(u.itemsPool)-1]
-// 	return items
-// }
 
 impl UdpGROTable {
     fn reset(&mut self) {
@@ -867,24 +861,22 @@ enum CoalesceResult {
 /// item, and returns the outcome.
 fn coalesce_udp_packets<B: ExpandBuffer>(
     pkt: &[u8],
+    pkt_bufs_index: usize,
     item: &mut UdpGROItem,
     bufs: &mut [B],
     bufs_offset: usize,
     is_v6: bool,
 ) -> CoalesceResult {
-    let buf = bufs[item.bufs_index as usize].as_ref();
-    // let pkt_head = &buf[bufs_offset..]; // the packet that will end up at the front
     let headers_len = item.iph_len as usize + UDP_H_LEN;
-    let coalesced_len = buf[bufs_offset..].len() + pkt.len() - headers_len;
-    if bufs[item.bufs_index as usize].buf_capacity() < bufs_offset * 2 + coalesced_len {
-        // We don't want to allocate a new underlying array if capacity is
-        // too small.
-        return CoalesceResult::InsufficientCap;
-    }
 
     if item.num_merged == 0
         && (item.c_sum_known_invalid
-            || !checksum_valid(&buf[bufs_offset..], item.iph_len, IPPROTO_UDP as _, is_v6))
+            || !checksum_valid(
+                &bufs[item.bufs_index as usize].as_ref()[bufs_offset..],
+                item.iph_len,
+                IPPROTO_UDP as _,
+                is_v6,
+            ))
     {
         return CoalesceResult::ItemInvalidCSum;
     }
@@ -892,7 +884,12 @@ fn coalesce_udp_packets<B: ExpandBuffer>(
     if !checksum_valid(pkt, item.iph_len, IPPROTO_UDP as _, is_v6) {
         return CoalesceResult::PktInvalidCSum;
     }
-    bufs[item.bufs_index as usize].buf_extend_from_slice(&pkt[headers_len..]);
+    // Record a payload segment instead of copying data (zero-copy writev path).
+    item.segments.push(PayloadSegment {
+        buf_idx: pkt_bufs_index,
+        start: bufs_offset + headers_len,
+        end: bufs[pkt_bufs_index].as_ref().len(),
+    });
     item.num_merged += 1;
     CoalesceResult::Success
 }
@@ -953,14 +950,12 @@ fn coalesce_tcp_packets<B: ExpandBuffer>(
         }
         // Flip the slice headers in bufs as part of prepend. The index of item
         // is already being tracked for writing.
+        // Safety for segments: bufs.swap only exchanges item.bufs_index and
+        // pkt_bufs_index. Any existing segments in item.segments reference
+        // other buffer indices (from prior append operations) which are
+        // unaffected by this swap.
         bufs.swap(item.bufs_index as usize, pkt_bufs_index);
     } else {
-        // pkt_head = &bufs[item.bufs_index as usize][bufs_offset..];
-        if bufs[item.bufs_index as usize].buf_capacity() < 2 * bufs_offset + coalesced_len {
-            // We don't want to allocate a new underlying array if capacity is
-            // too small.
-            return CoalesceResult::InsufficientCap;
-        }
         if item.num_merged == 0
             && !checksum_valid(
                 &bufs[item.bufs_index as usize].as_ref()[bufs_offset..],
@@ -980,11 +975,12 @@ fn coalesce_tcp_packets<B: ExpandBuffer>(
             bufs[item.bufs_index as usize].as_mut()
                 [bufs_offset + item.iph_len as usize + TCP_FLAGS_OFFSET] |= TCP_FLAG_PSH;
         }
-        // https://github.com/WireGuard/wireguard-go/blob/12269c2761734b15625017d8565745096325392f/tun/offload_linux.go#L495
-        // extendBy := len(pkt) - int(headersLen)
-        // 		bufs[item.bufsIndex] = append(bufs[item.bufsIndex], make([]byte, extendBy)...)
-        // 		copy(bufs[item.bufsIndex][bufsOffset+len(pktHead):], pkt[headersLen:])
-        bufs[item.bufs_index as usize].buf_extend_from_slice(&pkt[headers_len..]);
+        // Record a payload segment instead of copying data (zero-copy writev path).
+        item.segments.push(PayloadSegment {
+            buf_idx: pkt_bufs_index,
+            start: bufs_offset + headers_len,
+            end: bufs[pkt_bufs_index].as_ref().len(),
+        });
     }
 
     if gso_size > item.gso_size {
@@ -1220,7 +1216,8 @@ pub fn apply_tcp_coalesce_accounting<B: ExpandBuffer>(
                 };
                 let buf = bufs[item.bufs_index as usize].as_mut();
                 let pkt = &mut buf[offset..];
-                let pkt_len = pkt.len();
+                // pkt.len() is the lead buffer only; add coalesced payload from segments.
+                let pkt_len = pkt.len() + item.gso_size as usize * item.num_merged as usize;
 
                 // Calculate the pseudo header checksum and place it at the TCP
                 // checksum offset. Downstream checksum offloading will combine
@@ -1298,7 +1295,8 @@ pub fn apply_udp_coalesce_accounting<B: ExpandBuffer>(
 
                 let buf = bufs[item.bufs_index as usize].as_mut();
                 let pkt = &mut buf[offset..];
-                let pkt_len = pkt.len();
+                // pkt.len() is the lead buffer only; add coalesced payload from segments.
+                let pkt_len = pkt.len() + item.gso_size as usize * item.num_merged as usize;
 
                 // Calculate the pseudo header checksum and place it at the UDP
                 // checksum offset. Downstream checksum offloading will combine
@@ -1468,7 +1466,7 @@ fn udp_gro<B: ExpandBuffer>(
     let mut pkt_csum_known_invalid = false;
 
     if can == CanCoalesce::Append {
-        match coalesce_udp_packets(pkt, item, bufs, offset, is_v6) {
+        match coalesce_udp_packets(pkt, pkt_i, item, bufs, offset, is_v6) {
             CoalesceResult::Success => {
                 // 前面是引用，这里不需要再更新
                 // table.update_at(*item, items_len - 1);
@@ -1498,11 +1496,12 @@ fn udp_gro<B: ExpandBuffer>(
     GroResult::TableInsert
 }
 
-/// handleGRO evaluates bufs for GRO, and writes the indices of the resulting
 /// Process received packets and apply Generic Receive Offload (GRO) coalescing.
 ///
 /// This function examines a batch of received packets and coalesces packets belonging
 /// to the same TCP or UDP flow into larger segments, reducing per-packet overhead.
+/// Coalesced payloads are tracked as scatter-gather segments in [`WriteGroup`]s rather
+/// than being physically copied, enabling zero-copy writes via `writev`.
 ///
 /// # Arguments
 ///
@@ -1513,49 +1512,13 @@ fn udp_gro<B: ExpandBuffer>(
 /// * `tcp_table` - TCP GRO table for tracking TCP flows.
 /// * `udp_table` - UDP GRO table for tracking UDP flows.
 /// * `can_udp_gro` - Whether UDP GRO is supported (kernel feature).
-/// * `to_write` - Output vector that will be filled with indices of packets to write.
-///   Initially should be empty.
+/// * `to_write` - Output vector of [`WriteGroup`]s describing how to write each
+///   coalesced or standalone packet. Each group has a lead buffer index and optional
+///   scatter-gather payload segments from other buffers.
 ///
 /// # Returns
 ///
 /// Returns `Ok(())` on success, or an error if packet processing fails.
-///
-/// # Behavior
-///
-/// 1. Examines each packet to determine if it's a GRO candidate (TCP or UDP)
-/// 2. Attempts to coalesce the packet with previous packets in the same flow
-/// 3. Writes indices of final packets (coalesced or standalone) to `to_write`
-/// 4. Updates packet headers with appropriate virtio headers
-///
-/// # Example
-///
-/// ```no_run
-/// # #[cfg(target_os = "linux")]
-/// # {
-/// use tun_rs::{handle_gro, GROTable, VIRTIO_NET_HDR_LEN};
-///
-/// let mut gro_table = GROTable::default();
-/// let mut bufs = vec![vec![0u8; 1500]; 128];
-/// let mut to_write = Vec::new();
-///
-/// // After receiving packets into bufs with recv_multiple:
-/// // handle_gro(
-/// //     &mut bufs,
-/// //     VIRTIO_NET_HDR_LEN,
-/// //     &mut gro_table.tcp_table,
-/// //     &mut gro_table.udp_table,
-/// //     true,  // UDP GRO supported
-/// //     &mut to_write
-/// // )?;
-///
-/// // to_write now contains indices of packets to process
-/// // for idx in &to_write {
-/// //     let packet = &bufs[*idx];
-/// //     // process packet...
-/// // }
-/// # }
-/// # Ok::<(), std::io::Error>(())
-/// ```
 ///
 /// # Performance
 ///
@@ -1573,7 +1536,7 @@ pub fn handle_gro<B: ExpandBuffer>(
     tcp_table: &mut TcpGROTable,
     udp_table: &mut UdpGROTable,
     can_udp_gro: bool,
-    to_write: &mut Vec<usize>,
+    to_write: &mut Vec<WriteGroup>,
 ) -> io::Result<()> {
     let bufs_len = bufs.len();
     for i in 0..bufs_len {
@@ -1596,11 +1559,16 @@ pub fn handle_gro<B: ExpandBuffer>(
             GroResult::Noop => {
                 let hdr = VirtioNetHdr::default();
                 hdr.encode(&mut bufs[i].as_mut()[offset - VIRTIO_NET_HDR_LEN..offset])?;
-                // Fallthrough intended
-                to_write.push(i);
+                to_write.push(WriteGroup {
+                    lead_buf_idx: i,
+                    segments: vec![],
+                });
             }
             GroResult::TableInsert => {
-                to_write.push(i);
+                to_write.push(WriteGroup {
+                    lead_buf_idx: i,
+                    segments: vec![],
+                });
             }
             _ => {}
         }
@@ -1608,6 +1576,33 @@ pub fn handle_gro<B: ExpandBuffer>(
 
     let err_tcp = apply_tcp_coalesce_accounting(bufs, offset, tcp_table);
     let err_udp = apply_udp_coalesce_accounting(bufs, offset, udp_table);
+
+    // Transfer segments from GRO items into corresponding WriteGroups
+    for items in tcp_table.items_by_flow.values_mut() {
+        for item in items.iter_mut() {
+            if !item.segments.is_empty() {
+                for group in to_write.iter_mut() {
+                    if group.lead_buf_idx == item.bufs_index as usize {
+                        group.segments = std::mem::take(&mut item.segments);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for items in udp_table.items_by_flow.values_mut() {
+        for item in items.iter_mut() {
+            if !item.segments.is_empty() {
+                for group in to_write.iter_mut() {
+                    if group.lead_buf_idx == item.bufs_index as usize {
+                        group.segments = std::mem::take(&mut item.segments);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     err_tcp?;
     err_udp?;
     Ok(())
@@ -1915,7 +1910,7 @@ pub fn gso_none_checksum(in_buf: &mut [u8], csum_start: u16, csum_offset: u16) {
 ///
 /// - `tcp_gro_table`: State for TCP packet coalescing
 /// - `udp_gro_table`: State for UDP packet coalescing (if supported by kernel)
-/// - `to_write`: Internal buffer tracking which packets to emit
+/// - `write_groups`: Internal buffer of [`WriteGroup`]s tracking which packets to emit and their scatter-gather segments
 ///
 /// # Performance
 ///
@@ -1932,23 +1927,28 @@ pub fn gso_none_checksum(in_buf: &mut [u8], csum_start: u16, csum_offset: u16) {
 /// # Thread Safety
 ///
 /// `GROTable` is not thread-safe. Use one instance per thread or protect with a mutex.
-#[derive(Default)]
 pub struct GROTable {
-    pub(crate) to_write: Vec<usize>,
+    pub(crate) write_groups: Vec<WriteGroup>,
     pub(crate) tcp_gro_table: TcpGROTable,
     pub(crate) udp_gro_table: UdpGROTable,
+}
+
+impl Default for GROTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GROTable {
     pub fn new() -> GROTable {
         GROTable {
-            to_write: Vec::with_capacity(IDEAL_BATCH_SIZE),
+            write_groups: Vec::with_capacity(IDEAL_BATCH_SIZE),
             tcp_gro_table: TcpGROTable::new(),
             udp_gro_table: UdpGROTable::new(),
         }
     }
     pub(crate) fn reset(&mut self) {
-        self.to_write.clear();
+        self.write_groups.clear();
         self.tcp_gro_table.reset();
         self.udp_gro_table.reset();
     }
@@ -2069,5 +2069,294 @@ impl ExpandBuffer for &mut Vec<u8> {
 
     fn buf_extend_from_slice(&mut self, extend: &[u8]) {
         self.extend_from_slice(extend)
+    }
+}
+
+#[cfg(test)]
+mod writev_tests {
+    use super::*;
+
+    /// Build a minimal valid IPv4+TCP packet with correct checksums.
+    /// Returns a buffer with VIRTIO_NET_HDR_LEN bytes of zero prefix + the IP packet.
+    fn build_tcp4_packet(seq: u32, payload: &[u8], src_port: u16, dst_port: u16) -> Vec<u8> {
+        let iph_len: usize = 20;
+        let tcph_len: usize = 20;
+        let total_len = iph_len + tcph_len + payload.len();
+        let mut pkt = vec![0u8; VIRTIO_NET_HDR_LEN + total_len];
+        let offset = VIRTIO_NET_HDR_LEN;
+
+        // IPv4 header
+        pkt[offset] = 0x45; // version=4, ihl=5
+        BigEndian::write_u16(&mut pkt[offset + 2..offset + 4], total_len as u16);
+        pkt[offset + 8] = 64; // TTL
+        pkt[offset + 9] = 6; // protocol = TCP
+        // src addr: 10.0.0.1
+        pkt[offset + 12] = 10;
+        pkt[offset + 13] = 0;
+        pkt[offset + 14] = 0;
+        pkt[offset + 15] = 1;
+        // dst addr: 10.0.0.2
+        pkt[offset + 16] = 10;
+        pkt[offset + 17] = 0;
+        pkt[offset + 18] = 0;
+        pkt[offset + 19] = 2;
+        // IPv4 header checksum
+        let iph_csum = !checksum(&pkt[offset..offset + iph_len], 0);
+        BigEndian::write_u16(&mut pkt[offset + 10..offset + 12], iph_csum);
+
+        // TCP header
+        let tcp_off = offset + iph_len;
+        BigEndian::write_u16(&mut pkt[tcp_off..tcp_off + 2], src_port);
+        BigEndian::write_u16(&mut pkt[tcp_off + 2..tcp_off + 4], dst_port);
+        BigEndian::write_u32(&mut pkt[tcp_off + 4..tcp_off + 8], seq);
+        BigEndian::write_u32(&mut pkt[tcp_off + 8..tcp_off + 12], 0); // ack
+        pkt[tcp_off + 12] = (tcph_len as u8 / 4) << 4; // data offset
+        pkt[tcp_off + 13] = TCP_FLAG_ACK; // flags
+
+        // payload
+        pkt[tcp_off + tcph_len..tcp_off + tcph_len + payload.len()].copy_from_slice(payload);
+
+        // TCP checksum
+        let psum = pseudo_header_checksum_no_fold(
+            IPPROTO_TCP as _,
+            &pkt[offset + 12..offset + 16],
+            &pkt[offset + 16..offset + 20],
+            (total_len - iph_len) as u16,
+        );
+        let tcp_csum = !checksum(&pkt[tcp_off..offset + total_len], psum);
+        BigEndian::write_u16(&mut pkt[tcp_off + 16..tcp_off + 18], tcp_csum);
+
+        pkt
+    }
+
+    /// Build a minimal valid IPv4+UDP packet with correct checksums.
+    fn build_udp4_packet(payload: &[u8], src_port: u16, dst_port: u16) -> Vec<u8> {
+        let iph_len: usize = 20;
+        let udph_len: usize = 8;
+        let total_len = iph_len + udph_len + payload.len();
+        let mut pkt = vec![0u8; VIRTIO_NET_HDR_LEN + total_len];
+        let offset = VIRTIO_NET_HDR_LEN;
+
+        // IPv4 header
+        pkt[offset] = 0x45;
+        BigEndian::write_u16(&mut pkt[offset + 2..offset + 4], total_len as u16);
+        pkt[offset + 8] = 64; // TTL
+        pkt[offset + 9] = 17; // protocol = UDP
+        pkt[offset + 12] = 10;
+        pkt[offset + 13] = 0;
+        pkt[offset + 14] = 0;
+        pkt[offset + 15] = 1;
+        pkt[offset + 16] = 10;
+        pkt[offset + 17] = 0;
+        pkt[offset + 18] = 0;
+        pkt[offset + 19] = 2;
+        let iph_csum = !checksum(&pkt[offset..offset + iph_len], 0);
+        BigEndian::write_u16(&mut pkt[offset + 10..offset + 12], iph_csum);
+
+        // UDP header
+        let udp_off = offset + iph_len;
+        BigEndian::write_u16(&mut pkt[udp_off..udp_off + 2], src_port);
+        BigEndian::write_u16(&mut pkt[udp_off + 2..udp_off + 4], dst_port);
+        BigEndian::write_u16(
+            &mut pkt[udp_off + 4..udp_off + 6],
+            (udph_len + payload.len()) as u16,
+        );
+
+        // payload
+        pkt[udp_off + udph_len..udp_off + udph_len + payload.len()].copy_from_slice(payload);
+
+        // UDP checksum
+        let psum = pseudo_header_checksum_no_fold(
+            IPPROTO_UDP as _,
+            &pkt[offset + 12..offset + 16],
+            &pkt[offset + 16..offset + 20],
+            (total_len - iph_len) as u16,
+        );
+        let udp_csum = !checksum(&pkt[udp_off..offset + total_len], psum);
+        BigEndian::write_u16(&mut pkt[udp_off + 6..udp_off + 8], udp_csum);
+
+        pkt
+    }
+
+    #[test]
+    fn test_non_coalesced_produces_empty_segments() {
+        // Two TCP packets from DIFFERENT flows (different ports) should not coalesce.
+        let payload = vec![0xAA; 100];
+        let pkt1 = build_tcp4_packet(1000, &payload, 1111, 2222);
+        let pkt2 = build_tcp4_packet(1000, &payload, 3333, 4444);
+
+        let mut bufs = vec![pkt1, pkt2];
+        let mut gro_table = GROTable::new();
+
+        handle_gro(
+            &mut bufs,
+            VIRTIO_NET_HDR_LEN,
+            &mut gro_table.tcp_gro_table,
+            &mut gro_table.udp_gro_table,
+            false,
+            &mut gro_table.write_groups,
+        )
+        .unwrap();
+
+        // Both packets inserted as separate write groups
+        assert_eq!(gro_table.write_groups.len(), 2);
+        assert!(gro_table.write_groups[0].segments.is_empty());
+        assert!(gro_table.write_groups[1].segments.is_empty());
+    }
+
+    #[test]
+    fn test_tcp_append_coalesce_records_segment() {
+        // Two TCP packets from the SAME flow with sequential sequence numbers
+        let payload = vec![0xBB; 100];
+        let seq1 = 1000u32;
+        let seq2 = seq1 + payload.len() as u32;
+
+        let pkt1 = build_tcp4_packet(seq1, &payload, 5555, 8080);
+        let pkt2 = build_tcp4_packet(seq2, &payload, 5555, 8080);
+
+        let mut bufs = vec![pkt1, pkt2];
+        let mut gro_table = GROTable::new();
+
+        handle_gro(
+            &mut bufs,
+            VIRTIO_NET_HDR_LEN,
+            &mut gro_table.tcp_gro_table,
+            &mut gro_table.udp_gro_table,
+            false,
+            &mut gro_table.write_groups,
+        )
+        .unwrap();
+
+        // Only 1 write group (the second packet was coalesced into the first)
+        assert_eq!(gro_table.write_groups.len(), 1);
+        let group = &gro_table.write_groups[0];
+        assert_eq!(group.lead_buf_idx, 0);
+        // Should have 1 segment pointing to the second packet's payload
+        assert_eq!(group.segments.len(), 1);
+        let seg = &group.segments[0];
+        assert_eq!(seg.buf_idx, 1);
+        // Segment covers the payload region of the second packet
+        let headers_len = 20 + 20; // IP + TCP
+        assert_eq!(seg.start, VIRTIO_NET_HDR_LEN + headers_len);
+        assert_eq!(seg.end, bufs[1].len());
+    }
+
+    #[test]
+    fn test_udp_coalesce_records_segment() {
+        let payload = vec![0xCC; 100];
+        let pkt1 = build_udp4_packet(&payload, 6666, 9090);
+        let pkt2 = build_udp4_packet(&payload, 6666, 9090);
+
+        let mut bufs = vec![pkt1, pkt2];
+        let mut gro_table = GROTable::new();
+
+        handle_gro(
+            &mut bufs,
+            VIRTIO_NET_HDR_LEN,
+            &mut gro_table.tcp_gro_table,
+            &mut gro_table.udp_gro_table,
+            true, // enable UDP GRO
+            &mut gro_table.write_groups,
+        )
+        .unwrap();
+
+        assert_eq!(gro_table.write_groups.len(), 1);
+        let group = &gro_table.write_groups[0];
+        assert_eq!(group.lead_buf_idx, 0);
+        assert_eq!(group.segments.len(), 1);
+        let seg = &group.segments[0];
+        assert_eq!(seg.buf_idx, 1);
+        let headers_len = 20 + 8; // IP + UDP
+        assert_eq!(seg.start, VIRTIO_NET_HDR_LEN + headers_len);
+        assert_eq!(seg.end, bufs[1].len());
+    }
+
+    #[test]
+    fn test_coalesce_accounting_correct_total_len() {
+        // Coalesce 3 TCP packets, then verify accounting produces correct IP total length
+        let payload = vec![0xDD; 100];
+        let gso_size = payload.len() as u16;
+        let seq1 = 5000u32;
+        let seq2 = seq1 + gso_size as u32;
+        let seq3 = seq2 + gso_size as u32;
+
+        let pkt1 = build_tcp4_packet(seq1, &payload, 7777, 80);
+        let pkt2 = build_tcp4_packet(seq2, &payload, 7777, 80);
+        let pkt3 = build_tcp4_packet(seq3, &payload, 7777, 80);
+
+        let mut bufs = vec![pkt1, pkt2, pkt3];
+        let mut gro_table = GROTable::new();
+
+        handle_gro(
+            &mut bufs,
+            VIRTIO_NET_HDR_LEN,
+            &mut gro_table.tcp_gro_table,
+            &mut gro_table.udp_gro_table,
+            false,
+            &mut gro_table.write_groups,
+        )
+        .unwrap();
+
+        assert_eq!(gro_table.write_groups.len(), 1);
+        let group = &gro_table.write_groups[0];
+        assert_eq!(group.segments.len(), 2); // 2 extra segments (from pkt2, pkt3)
+
+        // Verify the VirtioNetHdr was written with correct gso_size
+        let hdr = VirtioNetHdr::decode(&bufs[0]).unwrap();
+        assert_eq!(hdr.gso_size, gso_size);
+        assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+
+        // Verify IP total length in the lead buffer reflects the full coalesced size
+        let offset = VIRTIO_NET_HDR_LEN;
+        let ip_total_len =
+            BigEndian::read_u16(&bufs[0][offset + 2..offset + 4]);
+        // Should be: headers(40) + lead_payload(100) + 2*gso_size(200)
+        let expected_total = 20 + 20 + 100 + 2 * 100;
+        assert_eq!(ip_total_len, expected_total as u16);
+    }
+
+    #[test]
+    fn test_write_group_segments_can_reconstruct_payload() {
+        // Verify that WriteGroup segments correctly reference the scattered payload
+        let payload = vec![0xEE; 50];
+        let seq1 = 2000u32;
+        let seq2 = seq1 + payload.len() as u32;
+
+        let pkt1 = build_tcp4_packet(seq1, &payload, 4444, 80);
+        let pkt2 = build_tcp4_packet(seq2, &payload, 4444, 80);
+
+        let mut bufs = vec![pkt1, pkt2];
+        let mut gro_table = GROTable::new();
+
+        handle_gro(
+            &mut bufs,
+            VIRTIO_NET_HDR_LEN,
+            &mut gro_table.tcp_gro_table,
+            &mut gro_table.udp_gro_table,
+            false,
+            &mut gro_table.write_groups,
+        )
+        .unwrap();
+
+        let group = &gro_table.write_groups[0];
+        assert_eq!(group.segments.len(), 1);
+
+        // Reconstruct the full payload from lead buffer + segments
+        let offset = VIRTIO_NET_HDR_LEN;
+        let lead = &bufs[group.lead_buf_idx][offset..];
+
+        let mut full_payload = Vec::new();
+        // Lead buffer payload
+        let headers_len = 20 + 20;
+        full_payload.extend_from_slice(&lead[headers_len..]);
+        // Segment payloads
+        for seg in &group.segments {
+            full_payload.extend_from_slice(&bufs[seg.buf_idx][seg.start..seg.end]);
+        }
+
+        // Total reconstructed payload should be 2x the original payload
+        assert_eq!(full_payload.len(), payload.len() * 2);
+        assert!(full_payload[..payload.len()].iter().all(|&b| b == 0xEE));
+        assert!(full_payload[payload.len()..].iter().all(|&b| b == 0xEE));
     }
 }

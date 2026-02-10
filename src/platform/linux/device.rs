@@ -21,6 +21,7 @@ use libc::{
 };
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
+use std::io::IoSlice;
 use std::{
     ffi::CString,
     io, mem,
@@ -336,15 +337,15 @@ impl DeviceImpl {
         bufs: &mut [B],
         offset: usize,
     ) -> io::Result<usize> {
-        self.send_multiple0(gro_table, bufs, offset, |tun, buf| tun.send(buf))
+        self.send_multiple0(gro_table, bufs, offset)
     }
-    pub(crate) fn send_multiple0<B: ExpandBuffer, W: FnMut(&Tun, &[u8]) -> io::Result<usize>>(
+    pub(crate) fn send_multiple0<B: ExpandBuffer>(
         &self,
         gro_table: &mut GROTable,
         bufs: &mut [B],
         mut offset: usize,
-        mut write_f: W,
     ) -> io::Result<usize> {
+        use crate::platform::linux::offload::WriteGroup;
         gro_table.reset();
         if self.vnet_hdr {
             handle_gro(
@@ -353,19 +354,98 @@ impl DeviceImpl {
                 &mut gro_table.tcp_gro_table,
                 &mut gro_table.udp_gro_table,
                 self.udp_gso,
-                &mut gro_table.to_write,
+                &mut gro_table.write_groups,
             )?;
             offset -= VIRTIO_NET_HDR_LEN;
         } else {
             for i in 0..bufs.len() {
-                gro_table.to_write.push(i);
+                gro_table.write_groups.push(WriteGroup {
+                    lead_buf_idx: i,
+                    segments: vec![],
+                });
             }
         }
 
         let mut total = 0;
         let mut err = Ok(());
-        for buf_idx in &gro_table.to_write {
-            match write_f(&self.tun, &bufs[*buf_idx].as_ref()[offset..]) {
+        for group in &gro_table.write_groups {
+            let lead = &bufs[group.lead_buf_idx].as_ref()[offset..];
+            let result = if group.segments.is_empty() {
+                self.tun.send(lead)
+            } else {
+                let mut iovecs: Vec<IoSlice<'_>> =
+                    Vec::with_capacity(1 + group.segments.len());
+                iovecs.push(IoSlice::new(lead));
+                for seg in &group.segments {
+                    iovecs.push(IoSlice::new(
+                        &bufs[seg.buf_idx].as_ref()[seg.start..seg.end],
+                    ));
+                }
+                self.tun.send_vectored(&iovecs)
+            };
+            match result {
+                Ok(n) => {
+                    total += n;
+                }
+                Err(e) => {
+                    if let Some(code) = e.raw_os_error() {
+                        if libc::EBADFD == code {
+                            return Err(e);
+                        }
+                    }
+                    err = Err(e)
+                }
+            }
+        }
+        err?;
+        Ok(total)
+    }
+    #[cfg(feature = "interruptible")]
+    pub(crate) fn send_multiple0_intr<B: ExpandBuffer>(
+        &self,
+        gro_table: &mut GROTable,
+        bufs: &mut [B],
+        mut offset: usize,
+        event: &crate::platform::InterruptEvent,
+    ) -> io::Result<usize> {
+        use crate::platform::linux::offload::WriteGroup;
+        gro_table.reset();
+        if self.vnet_hdr {
+            handle_gro(
+                bufs,
+                offset,
+                &mut gro_table.tcp_gro_table,
+                &mut gro_table.udp_gro_table,
+                self.udp_gso,
+                &mut gro_table.write_groups,
+            )?;
+            offset -= VIRTIO_NET_HDR_LEN;
+        } else {
+            for i in 0..bufs.len() {
+                gro_table.write_groups.push(WriteGroup {
+                    lead_buf_idx: i,
+                    segments: vec![],
+                });
+            }
+        }
+        let mut total = 0;
+        let mut err = Ok(());
+        for group in &gro_table.write_groups {
+            let lead = &bufs[group.lead_buf_idx].as_ref()[offset..];
+            let result = if group.segments.is_empty() {
+                self.tun.write_interruptible(lead, event)
+            } else {
+                let mut iovecs: Vec<IoSlice<'_>> =
+                    Vec::with_capacity(1 + group.segments.len());
+                iovecs.push(IoSlice::new(lead));
+                for seg in &group.segments {
+                    iovecs.push(IoSlice::new(
+                        &bufs[seg.buf_idx].as_ref()[seg.start..seg.end],
+                    ));
+                }
+                self.tun.writev_interruptible(&iovecs, event)
+            };
+            match result {
                 Ok(n) => {
                     total += n;
                 }
